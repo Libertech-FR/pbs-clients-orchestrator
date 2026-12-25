@@ -30,6 +30,9 @@ backup:
     - "--exclude /tmp"
     - "--exclude /var/cache"
   remote_tmp_dir: /root/.pbs-backup
+  # true : copie le client statique sur la cible (Linux x86_64) et l'utilise à
+  # la place du proxmox-backup-client installé.
+  static_client: false
 
 nobackup_marker:
   # Exclut automatiquement tout répertoire contenant ce fichier marqueur

@@ -78,8 +78,27 @@ d'environnement (`PBS_REPOSITORY`, `PBS_PASSWORD`, `PBS_FINGERPRINT`,
 | `backup_id`      | string        | non         | —                     | Identifiant de sauvegarde passé à `--backup-id`                     |
 | `extra_opts`     | liste[string] | non         | `[]`                  | Options supplémentaires ajoutées telles quelles à la commande `proxmox-backup-client backup` |
 | `remote_tmp_dir` | string        | non         | `/root/.pbs-backup`   | Répertoire temporaire sur la machine cible pour y déposer le script généré |
+| `static_client`  | bool          | non         | `false`               | Copie le `proxmox-backup-client` statique sur la cible et l'utilise à la place du client installé |
 
 `sources` doit contenir au moins une entrée.
+
+Avec `static_client: true`, rien n'est à installer sur la cible, qui doit
+être en Linux x86_64. L'orchestrateur cherche le binaire dans `bin/` à côté
+du script, puis dans `/usr/local/bin/proxmox-backup-client-static` (installé
+par le paquet). Il est conservé dans `remote_tmp_dir` sur la cible et n'est
+recopié que si sa version change. Si la copie échoue, le job échoue : il n'y
+a pas de repli sur le client installé. Les hooks ne sont pas concernés par
+cette option.
+
+La construction du paquet récupère la dernière version de
+`proxmox-backup-client-static` dans le
+[dépôt Proxmox](http://download.proxmox.com/debian/pbs-client). Le binaire
+n'est pas stocké dans git : pour utiliser cette option depuis un dépôt git,
+le placer dans `bin/proxmox-backup-client`.
+
+Le client fourni dans le paquet est développé par Proxmox et distribué sous AGPLv3
+(`bin/proxmox-backup-client.LICENSE`). Son code source est disponible sur
+<https://git.proxmox.com/?p=proxmox-backup.git>.
 
 ### `nobackup_marker` — exclusion par fichier marqueur
 

@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Client statique Proxmox (récupéré à la construction du paquet)
+/bin/proxmox-backup-client
+/.pbs-client/
+/.debpkg/

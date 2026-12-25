@@ -29,7 +29,8 @@
       "--exclude /tmp",
       "--exclude /var/cache"
     ],
-    "remote_tmp_dir": "/root/.pbs-backup"
+    "remote_tmp_dir": "/root/.pbs-backup",
+    "static_client": false
   },
 
   "nobackup_marker": {

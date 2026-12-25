@@ -74,8 +74,26 @@ the script run on the target machine.
 | `backup_id`      | string       | no       | —                    | Backup identifier passed to `--backup-id`                              |
 | `extra_opts`     | list[string] | no       | `[]`                 | Extra options appended as-is to the `proxmox-backup-client backup` command |
 | `remote_tmp_dir` | string       | no       | `/root/.pbs-backup`  | Temporary directory on the target machine to drop the generated script |
+| `static_client`  | bool         | no       | `false`              | Copy the static `proxmox-backup-client` to the target and use it instead of the installed one |
 
 `sources` must contain at least one entry.
+
+With `static_client: true`, nothing needs to be installed on the target,
+which must be Linux x86_64. The orchestrator looks for the binary in `bin/`
+next to the script, then at `/usr/local/bin/proxmox-backup-client-static`
+(installed by the package). It is kept in `remote_tmp_dir` on the target and
+only copied again when its version changes. If the copy fails, the job fails:
+there is no fallback to the installed client. Hooks are not affected by this
+option.
+
+The package build fetches the latest `proxmox-backup-client-static` from the
+[Proxmox repository](http://download.proxmox.com/debian/pbs-client). The
+binary is not stored in git: to use this option from a git checkout, place it
+at `bin/proxmox-backup-client`.
+
+The packaged client is developed by Proxmox and distributed under the AGPLv3
+(`bin/proxmox-backup-client.LICENSE`). Its source code is available at
+<https://git.proxmox.com/?p=proxmox-backup.git>.
 
 ### `nobackup_marker` — exclusion via marker file
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import shlex
@@ -34,6 +35,15 @@ from pathlib import Path
 
 DEFAULT_CONF_DIR = Path("/etc/pbs-backup-orchestrator/conf.d")
 DEFAULT_LOCK_FILE = Path("/var/run/pbs-backup-orchestrator.lock")
+
+# Client statique, par ordre de recherche : dépôt git, puis paquet .deb. Le
+# suffixe "-static" évite d'écraser un proxmox-backup-client déjà installé.
+STATIC_CLIENT_NAME = "proxmox-backup-client-static"
+STATIC_CLIENT_PATHS = (
+    Path(__file__).resolve().parent / "bin" / "proxmox-backup-client",
+    Path("/usr/local/bin") / STATIC_CLIENT_NAME,
+)
+STATIC_CLIENT_PLATFORM = "Linux x86_64"  # sortie attendue de "uname -sm"
 
 log = logging.getLogger("pbs-backup")
 
@@ -80,6 +90,7 @@ class JobConfig:
     post_backup_cmd: str = ""
 
     remote_tmp_dir: str = "/root/.pbs-backup"
+    static_client: bool = False
 
     notify: NotifyConfig = field(default_factory=NotifyConfig)
 
@@ -91,6 +102,19 @@ class JobConfig:
         if self.pbs_password_file:
             return Path(self.pbs_password_file).read_text().strip()
         return self.pbs_password
+
+
+@dataclass
+class StaticClient:
+    """Client statique local et son emplacement sur la machine cible."""
+
+    local_path: Path
+    sha256: str
+    remote_dir: str
+
+    @property
+    def remote_path(self) -> str:
+        return f"{self.remote_dir}/{STATIC_CLIENT_NAME}-{self.sha256[:16]}"
 
 
 def _section(data: dict, name: str) -> dict:
@@ -149,6 +173,12 @@ def load_job_config(path: Path) -> JobConfig:
 
     extra_opts = [str(o).strip() for o in backup.get("extra_opts", []) if str(o).strip()]
 
+    static_client = backup.get("static_client", False)
+    if not isinstance(static_client, bool):
+        raise ConfigError(
+            f"{path}: backup.static_client invalide ({static_client!r}), attendu true ou false"
+        )
+
     notify_when = str(notify.get("when", "error")).strip().lower() or "error"
     if notify_when not in ("always", "error", "never"):
         raise ConfigError(
@@ -186,8 +216,22 @@ def load_job_config(path: Path) -> JobConfig:
         pre_backup_cmd=str(hooks.get("pre_backup", "")),
         post_backup_cmd=str(hooks.get("post_backup", "")),
         remote_tmp_dir=str(backup.get("remote_tmp_dir", "/root/.pbs-backup")),
+        static_client=static_client,
         notify=notify_cfg,
     )
+
+
+def find_static_client(cfg: JobConfig) -> StaticClient:
+    for path in STATIC_CLIENT_PATHS:
+        if not path.is_file():
+            continue
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ConfigError(f"[{cfg.name}] client statique illisible: {exc}") from exc
+        return StaticClient(local_path=path, sha256=digest, remote_dir=cfg.remote_tmp_dir)
+    searched = ", ".join(str(p) for p in STATIC_CLIENT_PATHS)
+    raise ConfigError(f"[{cfg.name}] client statique introuvable (cherché dans : {searched})")
 
 
 # Fonction bash (portable BSD/GNU) injectée telle quelle dans le script
@@ -209,7 +253,7 @@ add_nobackup_excludes() {
 """
 
 
-def generate_remote_script(cfg: JobConfig) -> str:
+def generate_remote_script(cfg: JobConfig, client: str = "proxmox-backup-client") -> str:
     lines: list[str] = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
 
     lines.append(f"export PBS_REPOSITORY={shlex.quote(cfg.pbs_repository)}")
@@ -247,7 +291,7 @@ def generate_remote_script(cfg: JobConfig) -> str:
             lines.append(f"add_nobackup_excludes {shlex.quote(src_path)}")
     lines.append("")
 
-    cmd = ["proxmox-backup-client", "backup"]
+    cmd = [client, "backup"]
     cmd.extend(cfg.backup_sources)
     if cfg.backup_id:
         cmd.extend(["--backup-id", cfg.backup_id])
@@ -270,7 +314,66 @@ def ssh_base_args(cfg: JobConfig) -> list[str]:
     return args
 
 
-def push_and_run(cfg: JobConfig, script_text: str) -> tuple[bool, str]:
+def push_static_client(cfg: JobConfig, static: StaticClient) -> str | None:
+    """Installe le client statique sur la cible s'il n'y est pas déjà.
+
+    Retourne un message d'erreur, ou None en cas de succès.
+    """
+    ssh_args = ssh_base_args(cfg)
+    remote_dir = shlex.quote(static.remote_dir)
+    remote_path = shlex.quote(static.remote_path)
+    remote_tmp = shlex.quote(f"{static.remote_path}.tmp")
+
+    def checksum_ok(quoted_path: str) -> str:
+        return f'[ "$(sha256sum < {quoted_path} | cut -d" " -f1)" = {static.sha256} ]'
+
+    # Affiche la plateforme, puis "present" si le bon binaire est déjà en place.
+    check_cmd = (
+        f"uname -sm; if [ -x {remote_path} ] && {checksum_ok(remote_path)}; "
+        "then echo present; fi"
+    )
+    check = subprocess.run(
+        [*ssh_args, cfg.target, check_cmd],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+    )
+    if check.returncode != 0:
+        return f"Échec de la vérification du client statique sur {cfg.target} (code {check.returncode})."
+    output = check.stdout.splitlines()
+    if STATIC_CLIENT_PLATFORM not in output:
+        return (
+            f"Client statique incompatible avec {cfg.target}: plateforme "
+            f"{' '.join(output) or 'inconnue'!r}, attendu {STATIC_CLIENT_PLATFORM!r}."
+        )
+    if "present" in output:
+        return None
+
+    log.info("[%s] copie du client statique vers %s", cfg.name, cfg.target)
+    # Le binaire n'est mis en place qu'une fois vérifié ; les anciennes
+    # versions sont ensuite supprimées.
+    push_cmd = (
+        f"mkdir -p {remote_dir} && chmod 700 {remote_dir} && "
+        f"cat > {remote_tmp} && {checksum_ok(remote_tmp)} && "
+        f"chmod 700 {remote_tmp} && mv -f {remote_tmp} {remote_path} || "
+        f"{{ rm -f {remote_tmp}; exit 1; }}; "
+        f"for f in {remote_dir}/{STATIC_CLIENT_NAME}-*; do "
+        f'[ "$f" = {remote_path} ] || rm -f "$f"; done; exit 0'
+    )
+    with static.local_path.open("rb") as fh:
+        push = subprocess.run([*ssh_args, cfg.target, push_cmd], stdin=fh)
+    if push.returncode != 0:
+        return f"Échec de la copie du client statique vers {cfg.target} (code {push.returncode})."
+    return None
+
+
+def push_and_run(
+    cfg: JobConfig, script_text: str, static: StaticClient | None = None
+) -> tuple[bool, str]:
+    if static:
+        error = push_static_client(cfg, static)
+        if error:
+            log.error("[%s] %s", cfg.name, error)
+            return False, error
+
     remote_dir = cfg.remote_tmp_dir
     remote_script = f"{remote_dir}/{cfg.name}-{Path(tempfile.mktemp()).name}.sh"
 
@@ -392,18 +495,22 @@ def send_notification(cfg: JobConfig, ok: bool, message: str) -> None:
 def run_job(conf_file: Path, dry_run: bool) -> bool:
     try:
         cfg = load_job_config(conf_file)
+        static = find_static_client(cfg) if cfg.static_client else None
     except ConfigError as exc:
         log.error(str(exc))
         return False
 
-    script_text = generate_remote_script(cfg)
+    if static:
+        script_text = generate_remote_script(cfg, static.remote_path)
+    else:
+        script_text = generate_remote_script(cfg)
 
     if dry_run:
         print(f"---- [{cfg.name}] script généré (dry-run, non exécuté) ----")
         print(script_text)
         return True
 
-    ok, message = push_and_run(cfg, script_text)
+    ok, message = push_and_run(cfg, script_text, static)
     send_notification(cfg, ok, message)
     return ok
 

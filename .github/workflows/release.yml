@@ -10,12 +10,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v2
+      - name: fetch static proxmox-backup-client
+        env:
+          KEYRING: /usr/share/keyrings/proxmox-archive-keyring.gpg
+          KEYRING_SHA256: 136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45
+        run: |
+          sudo curl -fsSL --retry 3 -o "$KEYRING" https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg
+          echo "$KEYRING_SHA256  $KEYRING" | sha256sum -c -
+          sudo chmod 644 "$KEYRING"
+          echo "deb [arch=amd64 signed-by=$KEYRING] http://download.proxmox.com/debian/pbs-client trixie main" \
+            | sudo tee /etc/apt/sources.list.d/pbs-client.list
+          sudo apt-get update
+          # Download and extract only: nothing has to be installed on the runner
+          mkdir -p .pbs-client
+          (cd .pbs-client && apt-get download proxmox-backup-client-static)
+          dpkg-deb -x .pbs-client/proxmox-backup-client-static_*.deb .pbs-client/root
+          .pbs-client/root/usr/bin/proxmox-backup-client version
       - name: copy sources
         run: |
           mkdir -p .debpkg/etc/pbs_backup_orchestrator/conf.d
           mkdir -p .debpkg/usr/bin
           cp pbs_backup_orchestrator.py .debpkg/usr/bin
           chmod 700 .debpkg//usr/bin/pbs_backup_orchestrator.py
+          install -D -m 755 .pbs-client/root/usr/bin/proxmox-backup-client .debpkg/usr/local/bin/proxmox-backup-client-static
+          install -D -m 644 bin/proxmox-backup-client.LICENSE .debpkg/usr/share/doc/pbs-clients-orchestrator/proxmox-backup-client-static.LICENSE
+          install -D -m 644 .pbs-client/root/usr/share/doc/proxmox-backup-client-static/copyright .debpkg/usr/share/doc/pbs-clients-orchestrator/proxmox-backup-client-static.copyright
           cp conf.d/* .debpkg/etc/pbs_backup_orchestrator/conf.d
           cp README.* .debpkg/etc/pbs_backup_orchestrator
       - uses: jiro4989/build-deb-action@v3
